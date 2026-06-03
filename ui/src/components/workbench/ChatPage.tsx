@@ -18,6 +18,7 @@ import { ImageViewerProvider } from '../ui/image-viewer';
 import { Input } from '../ui/input';
 import { Markdown } from '../ui/markdown';
 import { Composer, type ComposerAttachment } from './Composer';
+import { QuickReplies } from './QuickReplies';
 
 // While a turn is in flight, reconcile the working/Stop state against the
 // controller on this cadence (the backend ``GET /turn-state`` is authoritative).
@@ -443,7 +444,7 @@ export const ChatPage: React.FC = () => {
   }, [working, syncTurnState]);
 
   const sendMessage = useCallback(
-    async (text: string, attachments?: ComposerAttachment[]) => {
+    async (text: string, attachments?: ComposerAttachment[], metadata?: Record<string, unknown>) => {
       // NB: no ``working`` guard — sending WHILE a turn runs is the queue
       // feature; the backend enqueues it (202) instead of refusing.
       const ready = (attachments ?? []).filter((a) => a.status === 'ready');
@@ -456,10 +457,10 @@ export const ChatPage: React.FC = () => {
         // stream — we don't hold the response open. ``apiFetch`` attaches the
         // CSRF token that ``protect_mutating_ui_requests`` requires under
         // remote-access mode (raw ``fetch`` would 403).
-        const requestBody =
-          ready.length > 0
+        const requestBody = {
+          text,
+          ...(ready.length > 0
             ? {
-                text,
                 content: {
                   text,
                   attachments: ready.map((a) => ({
@@ -472,7 +473,11 @@ export const ChatPage: React.FC = () => {
                   })),
                 },
               }
-            : { text };
+            : {}),
+          // Quick-reply click: tag the user row with the agent message it answers
+          // so the locked/highlighted state can be derived on reload.
+          ...(metadata ? { metadata } : {}),
+        };
         const response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -508,6 +513,19 @@ export const ChatPage: React.FC = () => {
       }
     },
     [sessionId, appendMessage, refreshQueue, markWorking],
+  );
+
+  // A quick-reply click sends the chosen label as a normal user turn, tagged with
+  // the agent message it answers so the group can lock + highlight the choice on
+  // reload (the answered state is derived from this metadata).
+  const handleQuickReply = useCallback(
+    (messageId: string, choice: string) => {
+      // Send the explicit choice too (not just as the text): the send-while-busy
+      // queue-merge can concatenate texts, so the highlight is derived from this
+      // label rather than the row text.
+      void sendMessage(choice, undefined, { quick_reply_for: messageId, quick_reply_choice: choice });
+    },
+    [sendMessage],
   );
 
   const stopMessage = useCallback(async () => {
@@ -716,7 +734,7 @@ export const ChatPage: React.FC = () => {
         </div>
       )}
 
-      <Transcript messages={messages} session={session} working={working} />
+      <Transcript messages={messages} session={session} working={working} onQuickReply={handleQuickReply} />
       <QueueStrip queue={queue} onRemove={removeQueued} onSendNow={sendQueueNow} />
       {/* key by session so the composer remounts per session — its draft-seeding
           + local value reset, instead of carrying across sessions (Codex P2). */}
@@ -907,10 +925,32 @@ interface TranscriptProps {
   messages: WorkbenchMessage[];
   session: WorkbenchSession;
   working: boolean;
+  onQuickReply: (messageId: string, choice: string) => void;
 }
 
-const Transcript: React.FC<TranscriptProps> = ({ messages, session, working }) => {
+const Transcript: React.FC<TranscriptProps> = ({ messages, session, working, onQuickReply }) => {
   const { t } = useTranslation();
+  // Answered quick-reply groups: a user reply tagged with ``quick_reply_for``
+  // marks that agent message's group as chosen (its text is the picked label),
+  // so the group renders locked + highlighted after reload.
+  const quickReplyAnswers = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const m of messages) {
+      const meta = m.metadata as { quick_reply_for?: unknown; quick_reply_choice?: unknown } | null;
+      const forId = meta?.quick_reply_for;
+      if (typeof forId !== 'string' || !forId) continue;
+      // Prefer the explicit choice (survives the queue-merge that can concatenate
+      // texts); fall back to the user message text.
+      const choice =
+        typeof meta?.quick_reply_choice === 'string' && meta.quick_reply_choice
+          ? meta.quick_reply_choice
+          : typeof m.text === 'string'
+            ? m.text
+            : '';
+      if (choice) map[forId] = choice;
+    }
+    return map;
+  }, [messages]);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   // ``true`` while the viewport is pinned to (or near) the bottom — drives both
@@ -996,7 +1036,13 @@ const Transcript: React.FC<TranscriptProps> = ({ messages, session, working }) =
       <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-5 md:px-8">
         <div ref={contentRef} className="mx-auto flex w-full max-w-[1080px] flex-col gap-3">
           {messages.map((message) => (
-            <MessageRow key={message.id} message={message} session={session} />
+            <MessageRow
+              key={message.id}
+              message={message}
+              session={session}
+              quickReplyChosen={quickReplyAnswers[message.id] ?? null}
+              onQuickReply={onQuickReply}
+            />
           ))}
           {showThinking && <ThinkingBubble session={session} />}
         </div>
@@ -1060,7 +1106,12 @@ const harnessLabel = (kind: string | null | undefined, t: (k: string) => string)
   }
 };
 
-const MessageRow: React.FC<{ message: WorkbenchMessage; session: WorkbenchSession }> = ({ message, session }) => {
+const MessageRow: React.FC<{
+  message: WorkbenchMessage;
+  session: WorkbenchSession;
+  quickReplyChosen?: string | null;
+  onQuickReply?: (messageId: string, choice: string) => void;
+}> = ({ message, session, quickReplyChosen, onQuickReply }) => {
   const { t } = useTranslation();
   // A notify row is a turn-terminal marker (e.g. an agent run that failed and
   // stopped without a result). Render it distinctly from an agent reply — gold
@@ -1076,6 +1127,14 @@ const MessageRow: React.FC<{ message: WorkbenchMessage; session: WorkbenchSessio
   // is rewritten inline into the text instead, handled by the Markdown renderer).
   const rawAttachments = (message.content as { attachments?: Array<Record<string, unknown>> })?.attachments;
   const messageAttachments = Array.isArray(rawAttachments) ? rawAttachments : [];
+  // Agent quick-reply buttons — parsed server-side into ``content.quick_replies``
+  // (one home for the parse; IM channels render native buttons from the same).
+  const rawQuickReplies = isAgent
+    ? (message.content as { quick_replies?: unknown } | null)?.quick_replies
+    : undefined;
+  const quickReplyOptions = Array.isArray(rawQuickReplies)
+    ? rawQuickReplies.filter((x): x is string => typeof x === 'string' && x.length > 0)
+    : [];
   return (
     <div
       className={clsx(
@@ -1147,6 +1206,13 @@ const MessageRow: React.FC<{ message: WorkbenchMessage; session: WorkbenchSessio
             );
           })}
         </div>
+      )}
+      {quickReplyOptions.length > 0 && onQuickReply && (
+        <QuickReplies
+          options={quickReplyOptions}
+          chosen={quickReplyChosen}
+          onChoose={(choice) => onQuickReply(message.id, choice)}
+        />
       )}
     </div>
   );

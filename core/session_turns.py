@@ -382,6 +382,16 @@ class SessionTurnManager:
                     attachment_specs = resolve_attachment_specs(
                         conn, session_id=session_id, attachments=queued_attachments
                     )
+                    # Preserve a quick-reply linkage queued during the turn so the
+                    # workbench can still lock + highlight the chosen button after a
+                    # reload (the answer is derived from this metadata). Last tagged
+                    # row in the segment wins on the rare multi-click merge.
+                    queued_metadata: dict = {}
+                    for r in segment:
+                        rm = r.get("metadata") or {}
+                        for key in ("quick_reply_for", "quick_reply_choice"):
+                            if rm.get(key):
+                                queued_metadata[key] = rm[key]
                     user_row = messages_service.append(
                         conn,
                         scope_id=segment[0]["scope_id"],
@@ -392,6 +402,7 @@ class SessionTurnManager:
                         message_type="user",
                         text="\n".join(texts),
                         content={"attachments": queued_attachments} if queued_attachments else None,
+                        metadata=queued_metadata or None,
                     )
                     inbox_row = messages_service.get_inbox_session(conn, session_id)
         except Exception:
