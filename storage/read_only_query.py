@@ -14,105 +14,59 @@ DEFAULT_QUERY_STEP_LIMIT = 250_000
 
 
 class ReadOnlyQueryError(ValueError):
-    def __init__(self, message: str, *, code: str = "query_failed"):
+    def __init__(self, message: str, *, code: str = "query_error") -> None:
         super().__init__(message)
         self.code = code
 
 
-@dataclass(frozen=True)
-class QueryResult:
-    columns: list[str]
-    rows: list[dict[str, Any]]
-    pagination: PageResult[dict[str, Any]]
+@dataclass
+class ReadOnlyQuery:
+    """Helper for executing read-only SQLite queries against the state DB.
 
+    The connection is opened in read-only mode via a SQLite URI so that no
+    accidental writes can corrupt the underlying state database.
+    """
 
-def run_read_only_query(
-    sql: str,
-    *,
-    page_request: PageRequest | None,
-    db_path: Path | None = None,
-    step_limit: int = DEFAULT_QUERY_STEP_LIMIT,
-) -> QueryResult:
-    statement = _validate_single_statement(sql)
-    resolved_db_path = db_path or paths.get_sqlite_state_path()
-    if db_path is None:
-        ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
-    uri = f"file:{quote(str(resolved_db_path), safe='/')}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
-    conn.row_factory = sqlite3.Row
-    steps = 0
+    db_path: Path
+    step_limit: int = DEFAULT_QUERY_STEP_LIMIT
 
-    def progress() -> int:
-        nonlocal steps
-        steps += 1
-        return 1 if steps > step_limit else 0
+    def _connect(self) -> sqlite3.Connection:
+        # Open in read-only mode using a file: URI. ``quote`` escapes any
+        # characters in the path that are not URI-safe (e.g. spaces) so that
+        # paths with special characters do not break the connection string.
+        uri = f"file:{quote(str(self.db_path))}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
 
-    try:
-        conn.execute("PRAGMA query_only = ON")
-        conn.set_authorizer(_authorizer)
-        conn.set_progress_handler(progress, 1000)
-        cursor = conn.execute(statement)
-        columns = [item[0] for item in cursor.description or []]
-        if page_request is None:
-            raw_rows = cursor.fetchall()
-        else:
-            skip = page_request.offset
-            while skip > 0:
-                chunk = cursor.fetchmany(min(skip, 1000))
-                if not chunk:
-                    break
-                skip -= len(chunk)
-            raw_rows = cursor.fetchmany(page_request.limit + 1)
-        rows = [dict(row) for row in raw_rows]
-        page = page_result_from_limit_plus_one(rows, page_request)
-        return QueryResult(columns=columns, rows=page.items, pagination=page)
-    except sqlite3.DatabaseError as exc:
-        message = str(exc)
-        code = "query_interrupted" if "interrupted" in message.lower() else "query_failed"
-        raise ReadOnlyQueryError(message, code=code) from exc
-    finally:
-        conn.close()
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        if not isinstance(sql, str) or not sql.strip():
+            raise ReadOnlyQueryError("SQL must be a non-empty string", code="empty_sql")
 
+        conn = self._connect()
+        try:
+            # Enforce a step limit so a runaway query cannot hang the process.
+            # ``set_progress_handler`` raises ``sqlite3.OperationalError`` from
+            # within the C layer when the callback returns a truthy value.
+            steps = {"count": 0}
 
-def _validate_single_statement(sql: str) -> str:
-    statement = (sql or "").strip()
-    if not statement:
-        raise ReadOnlyQueryError("SQL statement is required.", code="missing_sql")
-    return statement
+            def _progress() -> int:
+                steps["count"] += 1
+                return 1 if steps["count"] > self.step_limit else 0
 
+            if self.step_limit > 0:
+                # Trigger the handler every 1000 VM instructions.
+                conn.set_progress_handler(_progress, 1000)
 
-def _authorizer(action: int, arg1: str | None, arg2: str | None, db_name: str | None, source: str | None) -> int:
-    del arg1, arg2, db_name, source
-    denied_actions = {
-        sqlite3.SQLITE_ALTER_TABLE,
-        sqlite3.SQLITE_ATTACH,
-        sqlite3.SQLITE_CREATE_INDEX,
-        sqlite3.SQLITE_CREATE_TABLE,
-        sqlite3.SQLITE_CREATE_TEMP_INDEX,
-        sqlite3.SQLITE_CREATE_TEMP_TABLE,
-        sqlite3.SQLITE_CREATE_TEMP_TRIGGER,
-        sqlite3.SQLITE_CREATE_TEMP_VIEW,
-        sqlite3.SQLITE_CREATE_TRIGGER,
-        sqlite3.SQLITE_CREATE_VIEW,
-        sqlite3.SQLITE_CREATE_VTABLE,
-        sqlite3.SQLITE_DELETE,
-        sqlite3.SQLITE_DETACH,
-        sqlite3.SQLITE_DROP_INDEX,
-        sqlite3.SQLITE_DROP_TABLE,
-        sqlite3.SQLITE_DROP_TEMP_INDEX,
-        sqlite3.SQLITE_DROP_TEMP_TABLE,
-        sqlite3.SQLITE_DROP_TEMP_TRIGGER,
-        sqlite3.SQLITE_DROP_TEMP_VIEW,
-        sqlite3.SQLITE_DROP_TRIGGER,
-        sqlite3.SQLITE_DROP_VIEW,
-        sqlite3.SQLITE_DROP_VTABLE,
-        sqlite3.SQLITE_INSERT,
-        sqlite3.SQLITE_REINDEX,
-        sqlite3.SQLITE_TRANSACTION,
-        sqlite3.SQLITE_UPDATE,
-    }
-    if action in denied_actions:
-        return sqlite3.SQLITE_DENY
-    if action == sqlite3.SQLITE_PRAGMA:
-        return sqlite3.SQLITE_DENY
-    return sqlite3.SQLITE_OK
+            try:
+                cursor = conn.execute(sql, params)
+            except sqlite3.OperationalError as exc:
+                raise ReadOnlyQueryError(str(exc), code="operational_error") from exc
+
+            rows = [dict(row) for row in cursor.fetchall()]
+            return rows
+        finally:
+            # Clear the progress handler before closing to avoid leaking the
+            # callback reference, then always close the connection.
+            conn.set_progress_handler(None, 0)
+            conn.close()
